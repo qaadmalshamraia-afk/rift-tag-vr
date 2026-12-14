@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Rift Tag</title>
+<meta name="claude:search" content="Rift Tag is a WebXR virtual reality game for Meta Quest browsers. Climb and push off surfaces with your hands like Gorilla Tag, throw crates with telekinesis to stun a monster, and reach the glowing rift. Dark foggy 80s sci-fi horror look, similar to Gorilla Tag and Stranger Things.">
+<script src="./vendor/aframe-v1.5.0.min.js"></script>
+<style>html,body{margin:0;height:100%;background:#05050a}</style>
+</head>
+<body>
+<a-scene game fog="type: exponential; color: #07070f; density: 0.06" background="color: #05050a" vr-mode-ui="enabled: true">
+  <a-entity id="rig" position="0 0 4">
+    <a-entity id="cam" camera look-controls position="0 1.6 0">
+      <a-text id="msg" value="" align="center" position="0 -0.2 -1" width="2.2" color="#ff4d6d"></a-text>
+    </a-entity>
+    <a-entity id="lh" oculus-touch-controls="hand: left"></a-entity>
+    <a-entity id="rh" oculus-touch-controls="hand: right">
+      <a-sphere id="cd" radius="0.03" position="0 0.04 0.05" color="#44ddff"></a-sphere>
+    </a-entity>
+  </a-entity>
+
+  <a-plane rotation="-90 0 0" width="80" height="80" color="#0b0b12"></a-plane>
+  <a-light type="ambient" color="#334" intensity="0.5"></a-light>
+  <a-light id="neon" type="point" color="#ff2bd6" intensity="1.4" distance="30" position="0 5 -4"></a-light>
+
+  <a-entity id="rift" position="0 2.8 -13">
+    <a-torus radius="0.8" radius-tubular="0.06" color="#ff2bd6" material="emissive: #ff2bd6; emissiveIntensity: 1.5"></a-torus>
+    <a-circle radius="0.78" color="#ff2bd6" material="opacity: 0.35; transparent: true; side: double; emissive: #ff2bd6"></a-circle>
+    <a-light type="point" color="#ff2bd6" intensity="1" distance="8"></a-light>
+  </a-entity>
+
+  <a-entity id="mon" position="6 0 -6">
+    <a-cylinder radius="0.35" height="1.8" position="0 0.9 0" color="#14000a"></a-cylinder>
+    <a-sphere radius="0.25" position="0 2 0" color="#14000a"></a-sphere>
+    <a-sphere radius="0.05" position="-0.1 2.03 -0.2" color="#f00" material="emissive: #f00; emissiveIntensity: 2"></a-sphere>
+    <a-sphere radius="0.05" position="0.1 2.03 -0.2" color="#f00" material="emissive: #f00; emissiveIntensity: 2"></a-sphere>
+    <a-light type="point" color="#f00" intensity="0.8" distance="6" position="0 1 0"></a-light>
+  </a-entity>
+</a-scene>
+
+<script>
+// ===== Settings (tweak freely) =====
+const AIM_PITCH = 30;      // aim angle for the telekinesis ray (degrees). If aim feels low, raise it; high, lower it.
+const THROW_SPEED = 22, COOLDOWN = 2, STUN = 2.5;
+const PATROL_SPEED = 1.3, CHASE_SPEED = 3.6, SEE_RANGE = 10;
+
+AFRAME.registerComponent('game', {
+  init() { this.ready = false; this.el.addEventListener('loaded', () => this.setup()); },
+
+  setup() {
+    const T = AFRAME.THREE, S = this.el, $ = id => document.getElementById(id);
+    this.T = T; this.now = 0;
+    this.rig = $('rig'); this.cam = $('cam'); this.msg = $('msg'); this.cd = $('cd');
+    this.rift = $('rift'); this.monE = $('mon'); this.neon = $('neon');
+    this.hands = [{ e: $('lh'), last: new T.Vector3() }, { e: $('rh'), last: new T.Vector3() }];
+    this.vs = new T.Vector3(); this.state = 'play'; this.endTimer = 0;
+    this.held = null; this.cdUntil = 0; this.hb = 0; this.ac = null;
+
+    // Solid / climbable boxes (base at y=0): x, z, width, height, depth
+    this.boxes = [];
+    const add = (x, z, w, h, d, col) => {
+      const b = document.createElement('a-box');
+      b.setAttribute('position', `${x} ${h / 2} ${z}`);
+      b.setAttribute('width', w); b.setAttribute('height', h); b.setAttribute('depth', d);
+      b.setAttribute('color', col || '#23233a');
+      S.appendChild(b);
+      this.boxes.push({ x0: x - w / 2, x1: x + w / 2, z0: z - d / 2, z1: z + d / 2, top: h });
+    };
+    add(0, -9, 2.5, 0.6, 2); add(0, -11, 2.5, 1.2, 2); add(0, -13, 2.5, 1.8, 2, '#3a1a5a'); // stairs to the rift
+    add(-4, -3, 2, 1, 2); add(4, -5, 2, 1.4, 2); add(-7, -9, 2, 0.8, 2);
+    [[-6,-6],[6,-8],[-8,-12],[8,-14],[-5,0],[7,1],[-10,-4],[10,-5],[-3,-16],[4,-17],[-9,3],[9,4]]
+      .forEach(p => add(p[0], p[1], 0.5, 6, 0.5, '#1a1410'));   // tree trunks (climbable)
+
+    // Crates (telekinesis objects)
+    this.spawns = [[-2,-3],[2,-4],[-5,-6],[5,-7],[0,-6],[-3,-9]];
+    this.crates = this.spawns.map(s => {
+      const e = document.createElement('a-box');
+      e.setAttribute('width', 0.4); e.setAttribute('height', 0.4); e.setAttribute('depth', 0.4);
+      e.setAttribute('material', 'color: #3b2a66; emissive: #2a1060; emissiveIntensity: 0.7');
+      S.appendChild(e);
+      return { e, p: new T.Vector3(s[0], 0.2, s[1]), v: new T.Vector3(), danger: 0 };
+    });
+
+    // Monster
+    this.mon = { p: new T.Vector3(6, 0, -6), st: 'patrol', t: 0, wp: 0 };
+    this.wps = [[6,-6],[-6,-8],[0,-3],[-8,2],[7,3]];
+
+    // Neon grid, ash and aim line
+    const grid = new T.GridHelper(80, 80, 0x3a1a5a, 0x151525);
+    grid.position.set(0, 0.01, 0);
+    S.object3D.add(grid);
+    const n = 300, pos = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) { pos[i*3] = (Math.random()-.5)*50; pos[i*3+1] = Math.random()*8; pos[i*3+2] = (Math.random()-.5)*50; }
+    const g = new T.BufferGeometry(); g.setAttribute('position', new T.BufferAttribute(pos, 3));
+    this.ash = new T.Points(g, new T.PointsMaterial({ size: 0.035, color: 0x9999aa, transparent: true, opacity: 0.6 }));
+    S.object3D.add(this.ash);
+    this.line = new T.Line(new T.BufferGeometry().setFromPoints([new T.Vector3(), new T.Vector3(0,0,-1)]),
+      new T.LineBasicMaterial({ color: 0x44ddff, transparent: true, opacity: 0.35 }));
+    this.line.frustumCulled = false; S.object3D.add(this.line);
+
+    // Input: right hand = telekinesis (Grip = pull, Trigger = throw)
+    const rh = this.hands[1].e;
+    rh.addEventListener('gripdown', () => { this.audio(); this.grab(); });
+    rh.addEventListener('gripup', () => this.drop());
+    rh.addEventListener('triggerdown', () => { this.audio(); this.throwIt(); });
+    S.addEventListener('enter-vr', () => this.audio());
+    this.say('Push off surfaces with your hands', 4);
+    this.ready = true;
+  },
+
+  audio() {
+    if (!this.ac) { try { this.ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    if (this.ac && this.ac.state === 'suspended') this.ac.resume();
+  },
+  beep(f, d, type, v) {
+    if (!this.ac) return; const a = this.ac, o = a.createOscillator(), g = a.createGain();
+    o.type = type || 'sine'; o.frequency.value = f;
+    g.gain.setValueAtTime(v || 0.3, a.currentTime); g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + d);
+    o.connect(g); g.connect(a.destination); o.start(); o.stop(a.currentTime + d);
+  },
+  say(t, secs) { this.msg.setAttribute('value', t); clearTimeout(this.mt); this.mt = setTimeout(() => this.msg.setAttribute('value', ''), (secs || 3) * 1000); },
+
+  floorAt(x, z, y) {
+    let f = 0;
+    for (const b of this.boxes) if (x > b.x0 && x < b.x1 && z > b.z0 && z < b.z1 && y >= b.top - 0.4 && b.top > f) f = b.top;
+    return f;
+  },
+  touch(W) {
+    const r = 0.1; if (W.y < r) return true;
+    for (const b of this.boxes) if (W.x > b.x0 - r && W.x < b.x1 + r && W.z > b.z0 - r && W.z < b.z1 + r && W.y < b.top + r) return true;
+    return false;
+  },
+
+  // ===== Gorilla-style locomotion =====
+  move(dt) {
+    const T = this.T, rp = this.rig.object3D.position, sum = new T.Vector3(); let n = 0;
+    for (const h of this.hands) {
+      const L = h.e.object3D.position;
+      if (!h.init) { h.last.copy(L); h.init = true; continue; }
+      const mv = L.clone().sub(h.last), W = L.clone().add(rp);
+      if (mv.length() < 0.6 && this.touch(W)) { sum.sub(mv); n++; }
+      h.last.copy(L);
+    }
+    if (n) {
+      const d = sum.divideScalar(n); rp.add(d);
+      const v = d.divideScalar(dt).multiplyScalar(1.2); if (v.length() > 14) v.setLength(14);
+      this.vs.lerp(v, 0.6);
+    } else {
+      this.vs.y -= 9.8 * dt; rp.addScaledVector(this.vs, dt);
+    }
+    const cp = this.cam.object3D.position, f = this.floorAt(rp.x + cp.x, rp.z + cp.z, rp.y);
+    if (rp.y < f) { rp.y = f; if (this.vs.y < 0) this.vs.y = 0; this.vs.x *= 0.8; this.vs.z *= 0.8; }
+    rp.x = Math.max(-38, Math.min(38, rp.x)); rp.z = Math.max(-38, Math.min(38, rp.z));
+  },
+
+  // ===== Telekinesis =====
+  aim() {
+    const T = this.T, o = new T.Vector3(), q = new T.Quaternion(), obj = this.hands[1].e.object3D;
+    obj.getWorldPosition(o); obj.getWorldQuaternion(q);
+    const d = new T.Vector3(0, 0, -1).applyQuaternion(q)
+      .applyAxisAngle(new T.Vector3(1, 0, 0).applyQuaternion(q), AIM_PITCH * Math.PI / 180);
+    return { o, d };
+  },
+  grab() {
+    if (this.held || this.now < this.cdUntil || this.state !== 'play') return;
+    const { o, d } = this.aim(); let best = null, bs = 0.9;
+    for (const c of this.crates) {
+      const to = c.p.clone().sub(o), dist = to.length();
+      if (dist > 16) continue;
+      const cos = to.normalize().dot(d); if (cos > bs) { bs = cos; best = c; }
+    }
+    if (best) { this.held = best; best.danger = 0; this.beep(420, 0.12, 'sine', 0.25); }
+  },
+  drop() { if (this.held) { this.held = null; this.cdUntil = this.now + 0.5; } },
+  throwIt() {
+    if (!this.held) return;
+    const c = this.held, { d } = this.aim();
+    c.v.copy(d).multiplyScalar(THROW_SPEED); c.danger = 3;
+    this.held = null; this.cdUntil = this.now + COOLDOWN; this.beep(180, 0.2, 'sawtooth', 0.3);
+  },
+  tele(dt) {
+    const { o, d } = this.aim(); let end = o.clone().addScaledVector(d, 5);
+    if (this.held) {
+      const c = this.held, v = o.clone().addScaledVector(d, 0.8).sub(c.p).multiplyScalar(12);
+      if (v.length() > 15) v.setLength(15); c.v.copy(v); end = c.p.clone();
+    }
+    this.line.geometry.setFromPoints([o, end]);
+    const p = Math.min(1, Math.max(0, 1 - (this.cdUntil - this.now) / COOLDOWN));
+    this.cd.setAttribute('color', p >= 1 ? '#44ddff' : '#ff4444'); this.cd.object3D.scale.setScalar(0.5 + p * 0.5);
+  },
+  crateStep(dt) {
+    for (const c of this.crates) {
+      if (c !== this.held) {
+        c.v.y -= 9.8 * dt;
+        const f = this.floorAt(c.p.x, c.p.z, c.p.y - 0.2) + 0.2;
+        c.p.addScaledVector(c.v, dt);
+        if (c.p.y < f) { c.p.y = f; c.v.y = c.v.y < -1 ? -c.v.y * 0.3 : 0; c.v.x *= 0.85; c.v.z *= 0.85; }
+        c.danger -= dt;
+      }
+      c.e.object3D.position.copy(c.p);
+      if (c.v.length() > 2) c.e.object3D.rotation.x += dt * 4;
+    }
+  },
+
+  // ===== Monster AI (state machine) =====
+  monster(dt, t) {
+    const T = this.T, m = this.mon, H = new T.Vector3(); this.cam.object3D.getWorldPosition(H);
+    const dx = H.x - m.p.x, dz = H.z - m.p.z, hd = Math.hypot(dx, dz);
+    // Hit by a thrown crate?
+    for (const c of this.crates) {
+      if (c.danger > 0 && c.v.length() > 4 && c.p.distanceTo(new T.Vector3(m.p.x, 1, m.p.z)) < 0.9) {
+        m.st = 'stunned'; m.t = STUN; c.danger = 0; c.v.multiplyScalar(-0.3);
+        this.beep(90, 0.5, 'square', 0.4); this.say('STUNNED!', 1.5);
+      }
+    }
+    let tx = null, tz = null, sp = 0;
+    if (m.st === 'patrol') {
+      const w = this.wps[m.wp]; tx = w[0]; tz = w[1]; sp = PATROL_SPEED;
+      if (Math.hypot(tx - m.p.x, tz - m.p.z) < 0.5) m.wp = (m.wp + 1) % this.wps.length;
+      if (hd < SEE_RANGE) { m.st = 'chase'; this.beep(70, 0.7, 'sawtooth', 0.5); }
+    } else if (m.st === 'chase') {
+      tx = H.x; tz = H.z; sp = CHASE_SPEED;
+      if (hd > 16) m.st = 'patrol';
+      if (hd < 1.0 && H.y < 2.8) return this.end(false);
+    } else if (m.st === 'stunned') {
+      m.t -= dt; this.monE.object3D.rotation.z = Math.sin(t / 30) * 0.15;
+      if (m.t <= 0) { m.st = 'chase'; this.monE.object3D.rotation.z = 0; }
+    }
+    if (tx !== null) {
+      const ax = tx - m.p.x, az = tz - m.p.z, l = Math.hypot(ax, az) || 1;
+      m.p.x += ax / l * sp * dt; m.p.z += az / l * sp * dt;
+      this.monE.object3D.rotation.y = Math.atan2(-ax, -az);
+    }
+    this.monE.object3D.position.set(m.p.x, 0, m.p.z);
+    // Heartbeat when the monster is close
+    const dist = Math.hypot(dx, dz);
+    if (dist < 14 && this.ac) {
+      this.hb -= dt;
+      if (this.hb <= 0) {
+        const v = 0.5 * (1 - dist / 14);
+        this.beep(55, 0.2, 'sine', v); setTimeout(() => this.beep(50, 0.18, 'sine', v * 0.7), 180);
+        this.hb = 0.35 + dist / 14 * 0.9;
+      }
+    }
+    // Rift reached?
+    if (H.distanceTo(this.rift.object3D.position) < 1.3) this.end(true);
+  },
+
+  end(win) {
+    if (this.state !== 'play') return;
+    this.state = win ? 'won' : 'lost'; this.endTimer = 4;
+    this.say(win ? 'RIFT CLOSED - YOU WIN!' : 'CAUGHT!', 4);
+    win ? [523, 659, 784].forEach((f, i) => setTimeout(() => this.beep(f, 0.4, 'triangle', 0.3), i * 150))
+        : this.beep(60, 0.9, 'sawtooth', 0.6);
+  },
+  reset() {
+    this.rig.object3D.position.set(0, 0, 4); this.vs.set(0, 0, 0);
+    this.mon.p.set(6, 0, -6); this.mon.st = 'patrol'; this.mon.wp = 0;
+    this.monE.object3D.rotation.z = 0;
+    this.crates.forEach((c, i) => { c.p.set(this.spawns[i][0], 0.2, this.spawns[i][1]); c.v.set(0, 0, 0); c.danger = 0; });
+    this.held = null; this.hands.forEach(h => h.init = false); this.state = 'play';
+  },
+
+  tick(time, dtms) {
+    if (!this.ready) return;
+    const dt = Math.min(dtms / 1000, 0.05); if (dt <= 0) return;
+    this.now = time / 1000;
+    // Atmosphere: flickering neon, drifting ash, spinning rift
+    const L = this.neon.getObject3D('light'); if (L) L.intensity = Math.random() < 0.04 ? 0.1 : 1.4;
+    const a = this.ash.geometry.attributes.position;
+    for (let i = 0; i < a.count; i++) {
+      let y = a.getY(i) - dt * 0.25; if (y < 0) y = 8;
+      a.setY(i, y); a.setX(i, a.getX(i) + Math.sin(time / 1000 + i) * dt * 0.1);
+    }
+    a.needsUpdate = true;
+    this.rift.object3D.rotation.y += dt * 0.8;
+    if (this.state !== 'play') { this.endTimer -= dt; if (this.endTimer <= 0) this.reset(); return; }
+    this.move(dt); this.tele(dt); this.crateStep(dt); this.monster(dt, time);
+  }
+});
+</script>
+</body>
+</html>
